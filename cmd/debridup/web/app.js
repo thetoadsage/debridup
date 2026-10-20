@@ -11,6 +11,8 @@ const stateClass = value => SAFE_STATES.has(value) ? value : 'unknown';
 let ntfyConfigured = false;
 let editingMonitorID = null;
 let monitorConfigs = new Map();
+const pendingNotificationUpdates = new Set();
+let monitorSettingsVersion = 0;
 const providerDetails = {
   torbox: {name: 'TorBox', credential: 'API key'},
   premiumize: {name: 'Premiumize', credential: 'API key'},
@@ -76,6 +78,7 @@ async function api(path, options = {}) {
 let renderedCardSignature = null;
 
 function renderMonitorSettings(monitors) {
+  if (pendingNotificationUpdates.size) return;
   const items = Array.isArray(monitors) ? monitors : [];
   monitorConfigs = new Map(items.map(monitor => [monitor.id, monitor]));
 
@@ -83,9 +86,9 @@ function renderMonitorSettings(monitors) {
   // does, so the refresh cycle cannot silently drop a focused Edit button.
   const signature = `${timeZonePicker.timeZone}|${JSON.stringify(items)}`;
   if (signature === renderedCardSignature) return;
-  const focusedButton = document.activeElement?.closest?.('.edit-monitor, .delete-monitor');
+  const focusedButton = document.activeElement?.closest?.('.edit-monitor, .delete-monitor, .monitor-notifications');
   const focusedID = focusedButton?.dataset?.monitorId ?? null;
-  const focusedAction = focusedButton?.classList?.contains('delete-monitor') ? 'delete' : 'edit';
+  const focusedAction = focusedButton?.classList?.contains('monitor-notifications') ? 'monitor-notifications' : focusedButton?.classList?.contains('delete-monitor') ? 'delete-monitor' : 'edit-monitor';
   const enabledCount = items.filter(monitor => monitor.enabled).length;
   $('#provider-settings-summary').textContent = `${items.length} configured · ${enabledCount} enabled`;
 
@@ -94,11 +97,11 @@ function renderMonitorSettings(monitors) {
     const monitorID = Number(monitor.id) || 0;
     const enabled = Boolean(monitor.enabled);
     const state = stateClass(monitor.state);
-    return `<article class="provider-config-row"><div class="provider-config-identity"><p class="provider-name">${escapeHTML(monitor.name)}</p><span class="provider">${escapeHTML(providerName)}</span></div><div class="provider-config-details"><span class="config-detail ${enabled ? 'enabled' : 'paused'}">${enabled ? 'Enabled' : 'Paused'}</span><span class="config-detail config-state ${state}">${escapeHTML(formatState(monitor.state))}</span><span class="config-detail ${monitor.configured ? 'enabled' : 'paused'}">${monitor.configured ? 'Credential stored' : 'Credential required'}</span><span class="config-detail">Every ${Number(monitor.intervalSeconds) || 0}s</span><span class="config-detail">${Number(monitor.timeoutSeconds) || 0}s timeout</span><span class="config-detail">${Number(monitor.failureThreshold) || 0} failure${Number(monitor.failureThreshold) === 1 ? '' : 's'} / ${Number(monitor.recoveryThreshold) || 0} recovery</span><span class="config-detail">Last check: ${escapeHTML(formatTimestamp(monitor.lastCheck, timeZonePicker.timeZone))}</span>${monitor.publicCheck ? '<span class="config-detail">Public check on</span>' : ''}</div><div class="provider-config-actions"><button type="button" class="quiet edit-monitor" data-monitor-id="${monitorID}">Edit</button><button type="button" class="quiet danger-quiet delete-monitor" data-monitor-id="${monitorID}">Delete</button></div></article>`;
+    return `<article class="provider-config-row"><div class="provider-config-identity"><p class="provider-name">${escapeHTML(monitor.name)}</p><span class="provider">${escapeHTML(providerName)}</span></div><div class="provider-config-details"><span class="config-detail ${enabled ? 'enabled' : 'paused'}">${enabled ? 'Enabled' : 'Paused'}</span><span class="config-detail config-state ${state}">${escapeHTML(formatState(monitor.state))}</span><span class="config-detail ${monitor.configured ? 'enabled' : 'paused'}">${monitor.configured ? 'Credential stored' : 'Credential required'}</span><span class="config-detail">Every ${Number(monitor.intervalSeconds) || 0}s</span><span class="config-detail">${Number(monitor.timeoutSeconds) || 0}s timeout</span><span class="config-detail">${Number(monitor.failureThreshold) || 0} failure${Number(monitor.failureThreshold) === 1 ? '' : 's'} / ${Number(monitor.recoveryThreshold) || 0} recovery</span><span class="config-detail">Last check: ${escapeHTML(formatTimestamp(monitor.lastCheck, timeZonePicker.timeZone))}</span>${monitor.publicCheck ? '<span class="config-detail">Public check on</span>' : ''}</div><div class="provider-config-actions"><button type="button" class="quiet edit-monitor" data-monitor-id="${monitorID}">Edit</button><button type="button" class="quiet danger-quiet delete-monitor" data-monitor-id="${monitorID}">Delete</button></div><label class="provider-notification-toggle"><input type="checkbox" class="monitor-notifications" data-monitor-id="${monitorID}" aria-label="Incident notifications for ${escapeHTML(monitor.name)}" aria-describedby="provider-notifications-help" ${monitor.notificationsEnabled ? 'checked' : ''}><span>Incident notifications</span></label></article>`;
   }).join('') : '<article class="provider-empty-state"><div><strong>No providers configured</strong><p class="muted">Add a provider to start checking service health.</p></div><button type="button" id="add-first-monitor">Add your first provider</button></article>';
   renderedCardSignature = signature;
   if (focusedID !== null) {
-    $(`.${focusedAction}-monitor[data-monitor-id="${focusedID}"]`)?.focus?.();
+    $(`.${focusedAction}[data-monitor-id="${focusedID}"]`)?.focus?.();
   }
 }
 
@@ -118,8 +121,49 @@ $('#provider-settings-list').addEventListener('click', event => {
 });
 
 async function loadMonitorSettings() {
-  renderMonitorSettings(await api('/api/monitors'));
+  if (pendingNotificationUpdates.size) return;
+  const version = ++monitorSettingsVersion;
+  try {
+    const monitors = await api('/api/monitors');
+    if (version === monitorSettingsVersion) renderMonitorSettings(monitors);
+  } catch (error) {
+    if (version === monitorSettingsVersion) throw error;
+  }
 }
+
+$('#provider-settings-list').addEventListener('change', async event => {
+  const input = event.target?.closest?.('.monitor-notifications');
+  if (!input) return;
+  const id = Number(input.dataset.monitorId);
+  const config = monitorConfigs.get(id);
+  if (!config || pendingNotificationUpdates.has(id)) return;
+  const enabled = input.checked;
+  const hadFocus = document.activeElement === input;
+  pendingNotificationUpdates.add(id);
+  ++monitorSettingsVersion;
+  input.disabled = true;
+  const output = $('#provider-notifications-message');
+  output.className = 'channel-message';
+  output.textContent = `Saving notifications for ${config.name}…`;
+  try {
+    const result = await api(`/api/monitors/${id}/notifications`, {
+      method: 'PUT', body: JSON.stringify({enabled}),
+    });
+    config.notificationsEnabled = result.enabled;
+    input.checked = result.enabled;
+    output.className = 'channel-message success';
+    output.textContent = `Notifications ${result.enabled ? 'on' : 'off'} for ${config.name}.`;
+  } catch (error) {
+    input.checked = config.notificationsEnabled;
+    output.className = 'channel-message error';
+    output.textContent = error.message;
+  } finally {
+    ++monitorSettingsVersion;
+    pendingNotificationUpdates.delete(id);
+    input.disabled = false;
+    if (hadFocus && document.activeElement === document.body) input.focus();
+  }
+});
 
 async function loadNotificationSettings() {
   renderNtfy(await api('/api/notifications/ntfy'));

@@ -372,6 +372,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/monitors", a.auth(a.listMonitors))
 	mux.HandleFunc("POST /api/monitors", a.auth(a.createMonitor))
 	mux.HandleFunc("PUT /api/monitors/{id}", a.auth(a.updateMonitor))
+	mux.HandleFunc("PUT /api/monitors/{id}/notifications", a.auth(a.putMonitorNotifications))
 	mux.HandleFunc("DELETE /api/monitors/{id}", a.auth(a.deleteMonitor))
 	mux.HandleFunc("POST /api/monitors/{id}/reset", a.auth(a.resetMonitorStats))
 	mux.HandleFunc("POST /api/monitors/{id}/test", a.auth(a.testMonitor))
@@ -1124,17 +1125,18 @@ func (a *app) monitorSecret(id int64) (string, error) {
 func (a *app) listMonitors(w http.ResponseWriter, r *http.Request) {
 	type item struct {
 		monitor
-		State      string `json:"state"`
-		StateSince *int64 `json:"stateSince"`
-		LastCheck  *int64 `json:"lastCheck"`
-		Configured bool   `json:"configured"`
+		State                string `json:"state"`
+		StateSince           *int64 `json:"stateSince"`
+		LastCheck            *int64 `json:"lastCheck"`
+		Configured           bool   `json:"configured"`
+		NotificationsEnabled bool   `json:"notificationsEnabled"`
 	}
 	// One query: the per-monitor state lookup and the secret-existence count
 	// used to be issued separately for every row.
 	rows, err := a.db.QueryContext(r.Context(), `
 	SELECT m.id,m.provider,m.name,m.enabled,m.interval_seconds,m.timeout_seconds,m.failure_threshold,m.recovery_threshold,m.public_check,
 	       s.current_state,s.state_since,s.last_check_at,
-	       EXISTS(SELECT 1 FROM monitor_secrets ms WHERE ms.monitor_id=m.id)
+	       EXISTS(SELECT 1 FROM monitor_secrets ms WHERE ms.monitor_id=m.id),m.notifications_enabled
 	FROM monitors m LEFT JOIN monitor_states s ON s.monitor_id=m.id
 	ORDER BY m.id`)
 	if err != nil {
@@ -1145,17 +1147,18 @@ func (a *app) listMonitors(w http.ResponseWriter, r *http.Request) {
 	out := make([]item, 0)
 	for rows.Next() {
 		var i item
-		var enabled, public, configured int
+		var enabled, public, configured, notificationsEnabled int
 		var currentState sql.NullString
 		var stateSince, lastCheck sql.NullInt64
 		if err = rows.Scan(&i.ID, &i.Provider, &i.Name, &enabled, &i.IntervalSeconds, &i.TimeoutSeconds, &i.FailureThreshold, &i.RecoveryThreshold, &public,
-			&currentState, &stateSince, &lastCheck, &configured); err != nil {
+			&currentState, &stateSince, &lastCheck, &configured, &notificationsEnabled); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "could not load monitors"})
 			return
 		}
 		i.Enabled = enabled == 1
 		i.PublicCheck = public == 1
 		i.Configured = configured == 1
+		i.NotificationsEnabled = notificationsEnabled == 1
 		if currentState.Valid {
 			i.State = currentState.String
 		}
@@ -1962,23 +1965,17 @@ func (a *app) testNtfy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) enqueueNotification(incidentID int64, eventType, name, previous, next, summary string, at time.Time) {
-	rows, err := a.db.Query(`SELECT id FROM notification_channels WHERE kind='ntfy' AND enabled=1`)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
 	message := fmt.Sprintf("%s: %s", name, summary)
 	if eventType == "recovered" {
 		message = fmt.Sprintf("%s: recovered", name)
 	}
 	payload, _ := json.Marshal(map[string]string{"title": "DebridUp " + eventType, "message": message, "event": eventType, "state": next, "previousState": previous, "at": at.UTC().Format(time.RFC3339)})
-	for rows.Next() {
-		var channelID int64
-		if rows.Scan(&channelID) != nil {
-			continue
-		}
-		_, _ = a.db.Exec(`INSERT INTO notification_outbox(channel_id,incident_id,event_type,payload,next_attempt_at) VALUES(?,?,?,?,?)`, channelID, incidentID, eventType, string(payload), time.Now().Unix())
-	}
+	// Evaluate the saved preference with the insert, rather than a monitor
+	// snapshot taken before a potentially slow provider check.
+	_, _ = a.db.Exec(`INSERT INTO notification_outbox(channel_id,incident_id,event_type,payload,next_attempt_at)
+		SELECT c.id,i.id,?,?,? FROM notification_channels c
+		JOIN incidents i ON i.id=? JOIN monitors m ON m.id=i.monitor_id
+		WHERE c.kind='ntfy' AND c.enabled=1 AND m.notifications_enabled=1`, eventType, string(payload), time.Now().Unix(), incidentID)
 }
 func (a *app) notificationWorker(ctx context.Context) {
 	t := time.NewTicker(15 * time.Second)
@@ -2022,6 +2019,15 @@ func (a *app) deliverNtfy(j struct {
 	attempts      int
 	nonce, cipher []byte
 }) {
+	// A job may have been loaded just before its provider was muted.
+	var allowed bool
+	if err := a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM notification_outbox o
+		JOIN notification_channels c ON c.id=o.channel_id
+		LEFT JOIN incidents i ON i.id=o.incident_id LEFT JOIN monitors m ON m.id=i.monitor_id
+		WHERE o.id=? AND o.status IN ('pending','retry') AND c.enabled=1
+		AND (o.incident_id IS NULL OR m.notifications_enabled=1))`, j.id).Scan(&allowed); err != nil || !allowed {
+		return
+	}
 	plain, err := a.decrypt(j.nonce, j.cipher, "channel:ntfy")
 	if err == nil {
 		var payload map[string]string
@@ -2042,7 +2048,7 @@ func (a *app) deliverNtfy(j struct {
 	if delay > time.Hour {
 		delay = time.Hour
 	}
-	_, _ = a.db.Exec(`UPDATE notification_outbox SET status='retry',attempts=?,next_attempt_at=?,last_error=? WHERE id=?`, attempt, time.Now().Add(delay).Unix(), safeErr(err), j.id)
+	_, _ = a.db.Exec(`UPDATE notification_outbox SET status='retry',attempts=?,next_attempt_at=?,last_error=? WHERE id=? AND status IN ('pending','retry')`, attempt, time.Now().Add(delay).Unix(), safeErr(err), j.id)
 }
 
 func (a *app) sendNtfy(url, title, message, tags, eventID string) error {

@@ -53,6 +53,12 @@ Use a TLS reverse proxy before making DebridUp available outside a trusted priva
 - **Incidents** lists current and recovered incidents.
 - **Service history** shows availability, status changes, and latency trends.
 - **Settings** manages providers, ntfy notifications, display time zone, and theme.
+
+In **Settings → Provider settings**, use **Incident notifications** to turn
+alerts on or off for each configured provider. Changes save automatically and
+notifications start enabled for existing and new providers. The ntfy channel
+must also be enabled to receive alerts. Turning a provider's notifications off
+cancels its queued alerts; monitoring and incident history continue normally.
 - **Export JSON** downloads service statistics and incident timelines for the selected period. You can give the file to an AI to generate a written report.
 
 The dashboard refreshes every 30 seconds while visible. Raw checks are retained for 90 days by default; incidents remain after their raw samples expire.

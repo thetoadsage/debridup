@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const currentSchemaVersion = 6
+const currentSchemaVersion = 7
 
 // maxOpenConnections bounds the SQLite pool. Readers run concurrently in WAL
 // mode; writers serialise, so a handful of connections is the useful range.
@@ -201,6 +201,10 @@ CREATE INDEX IF NOT EXISTS check_rollups_window ON check_rollups(bucket_width, b
 			}
 		}
 		return rebuildRollups(ctx, tx, nil)
+	case 7:
+		// Existing and new monitors keep notifications on until explicitly muted.
+		_, err := tx.ExecContext(ctx, `ALTER TABLE monitors ADD COLUMN notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK(notifications_enabled IN (0,1))`)
+		return err
 	default:
 		return errors.New("unknown schema migration")
 	}

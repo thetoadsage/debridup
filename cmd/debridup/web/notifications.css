@@ -22,6 +22,10 @@
 .channel-message { min-height: 21px; margin: 0; color: var(--muted); font-size: 13px; }
 .channel-message.success { color: var(--green); }
 .channel-message.error { color: var(--red); }
+.provider-notification-toggle { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; min-height: 44px; border-top: 1px solid var(--border); cursor: pointer; color: var(--text); font-size: 13px; }
+.provider-notification-toggle input { width: 18px; height: 18px; flex: 0 0 auto; }
+.provider-notification-toggle:has(input:disabled) { cursor: wait; opacity: .65; }
+#provider-notifications-message { margin-top: 12px; }
 
 @media (max-width: 560px) {
   .time-zone-setting { align-items: stretch; flex-direction: column; }
