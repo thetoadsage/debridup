@@ -168,12 +168,7 @@ func TestMutingCancelsQueuedAlertsAndLoadedJobs(t *testing.T) {
 	setTestNotifications(t, a, "1", `{"enabled":false}`, 200)
 	// Simulate a job loaded before the preference changed. Nil client/key
 	// ensures an accidental attempt to decrypt/send cannot silently pass.
-	a.deliverNtfy(struct {
-		id, channelID int64
-		payload       string
-		attempts      int
-		nonce, cipher []byte
-	}{id: 1, channelID: 1, payload: "{}"})
+	a.deliverNtfy(1)
 	setTestNotifications(t, a, "1", `{"enabled":true}`, 200)
 	for query, want := range map[string]int{
 		`SELECT COUNT(*) FROM notification_outbox WHERE status='cancelled'`:                 2,
@@ -246,5 +241,43 @@ func TestNotificationDeliveryHonorsSavedPreferences(t *testing.T) {
 				t.Fatalf("cancellation lost: %s", status)
 			}
 		})
+	}
+}
+
+func TestTopicChangesDuringDeliveryBatch(t *testing.T) {
+	a := &app{db: migratedTestDB(t), key: []byte(strings.Repeat("k", 32))}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := "/new"
+		if calls.Add(1) == 1 {
+			want = "/old"
+			nonce, ciphertext, err := a.encrypt([]byte("http://"+r.Host+"/new"), "channel:ntfy")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if _, err = a.db.Exec("UPDATE notification_channels SET nonce=?,ciphertext=?", nonce, ciphertext); err != nil {
+				t.Error(err)
+			}
+		}
+		if r.URL.Path != want {
+			t.Errorf("sent to %s, want %s", r.URL.Path, want)
+		}
+	}))
+	defer server.Close()
+	a.client = server.Client()
+	nonce, ciphertext, err := a.encrypt([]byte(server.URL+"/old"), "channel:ntfy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.db.Exec("INSERT INTO notification_channels(id,kind,enabled,nonce,ciphertext,updated_at) VALUES(1,'ntfy',1,?,?,1)", nonce, ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.db.Exec("INSERT INTO notification_outbox(channel_id,event_type,payload,next_attempt_at) VALUES(1,'opened','{}',1),(1,'recovered','{}',1)"); err != nil {
+		t.Fatal(err)
+	}
+	a.deliverNotifications()
+	if calls.Load() != 2 {
+		t.Fatalf("got %d sends, want 2", calls.Load())
 	}
 }

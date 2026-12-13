@@ -174,3 +174,23 @@ func TestRunCoordinatorCompletedManualRunDelaysScheduledRun(t *testing.T) {
 		t.Fatalf("claim after interval = %v, want accepted", got)
 	}
 }
+
+func TestPrioritizeUnderCapacityPressure(t *testing.T) {
+	c := newRunCoordinator(1)
+	now := time.Now()
+	monitors := []monitor{{ID: 1, IntervalSeconds: 60}, {ID: 2, IntervalSeconds: 15}, {ID: 3, IntervalSeconds: 60}}
+	for i, want := range []int64{1, 2, 3, 2, 1} {
+		c.prioritize(monitors)
+		first := monitors[0]
+		if first.ID != want || c.Claim(first.ID, now, time.Duration(first.IntervalSeconds)*time.Second) != claimAccepted {
+			t.Fatalf("tick %d: first monitor %d, want %d eligible", i, first.ID, want)
+		}
+		c.Release(first.ID)
+		now = now.Add(20 * time.Second)
+	}
+	c.RequestImmediate(1)
+	c.prioritize(monitors)
+	if monitors[0].ID != 1 {
+		t.Fatal("immediate check lost priority")
+	}
+}

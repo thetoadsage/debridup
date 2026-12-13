@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -146,12 +147,30 @@ func (a *app) scheduler(ctx context.Context) {
 	}
 }
 
+// Keep immediate and never-run checks first, then serve the oldest deadline.
+// Stable ties retain the database order. Claim rechecks eligibility under lock.
+func (c *runCoordinator) prioritize(monitors []monitor) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deadline := func(m monitor) time.Time {
+		last := c.lastRuns[m.ID]
+		if _, immediate := c.pendingImmediate[m.ID]; immediate || last.IsZero() {
+			return time.Time{}
+		}
+		return last.Add(time.Duration(m.IntervalSeconds) * time.Second)
+	}
+	sort.SliceStable(monitors, func(i, j int) bool {
+		return deadline(monitors[i]).Before(deadline(monitors[j]))
+	})
+}
+
 func (a *app) runDueMonitorsAt(now time.Time) {
 	monitors, err := a.monitors()
 	if err != nil {
 		a.logger.Error("load monitors", "error", err)
 		return
 	}
+	a.runs.prioritize(monitors)
 	for _, m := range monitors {
 		if !m.Enabled || a.runs.Claim(m.ID, now, time.Duration(m.IntervalSeconds)*time.Second) != claimAccepted {
 			continue

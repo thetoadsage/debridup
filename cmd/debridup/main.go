@@ -941,10 +941,9 @@ func (a *app) recordResult(m monitor, source string, r checkResult) (int64, erro
 		}
 	} else {
 		ms.RecoveryStreak = 0
-		if ms.LastRaw == r.State {
-			ms.FailureStreak++
-		} else {
-			ms.FailureStreak = 1
+		// A change in failure category does not interrupt an outage.
+		ms.FailureStreak++
+		if ms.FailureStreak == 1 {
 			ms.FailureStartedAt = r.CheckedAt.Unix()
 		}
 		ms.LastRaw = r.State
@@ -1990,52 +1989,43 @@ func (a *app) notificationWorker(ctx context.Context) {
 	}
 }
 func (a *app) deliverNotifications() {
-	rows, err := a.db.Query(`SELECT o.id,o.channel_id,o.payload,o.attempts,c.nonce,c.ciphertext FROM notification_outbox o JOIN notification_channels c ON c.id=o.channel_id WHERE o.status IN ('pending','retry') AND o.next_attempt_at<=? ORDER BY o.id LIMIT 25`, time.Now().Unix())
+	rows, err := a.db.Query(`SELECT id FROM notification_outbox WHERE status IN ('pending','retry') AND next_attempt_at<=? ORDER BY id LIMIT 25`, time.Now().Unix())
 	if err != nil {
 		return
 	}
 	defer rows.Close()
-	type job struct {
-		id, channelID int64
-		payload       string
-		attempts      int
-		nonce, cipher []byte
-	}
-	var jobs []job
+	var ids []int64
 	for rows.Next() {
-		var j job
-		if rows.Scan(&j.id, &j.channelID, &j.payload, &j.attempts, &j.nonce, &j.cipher) != nil {
-			continue
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
 		}
-		jobs = append(jobs, j)
 	}
-	for _, j := range jobs {
-		a.deliverNtfy(j)
+	for _, id := range ids {
+		a.deliverNtfy(id)
 	}
 }
-func (a *app) deliverNtfy(j struct {
-	id, channelID int64
-	payload       string
-	attempts      int
-	nonce, cipher []byte
-}) {
-	// A job may have been loaded just before its provider was muted.
-	var allowed bool
-	if err := a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM notification_outbox o
+
+func (a *app) deliverNtfy(id int64) {
+	// A provider may be muted or the topic changed while earlier jobs send.
+	var nonce, ciphertext []byte
+	var body string
+	var attempts int
+	if err := a.db.QueryRow(`SELECT c.nonce,c.ciphertext,o.payload,o.attempts FROM notification_outbox o
 		JOIN notification_channels c ON c.id=o.channel_id
 		LEFT JOIN incidents i ON i.id=o.incident_id LEFT JOIN monitors m ON m.id=i.monitor_id
 		WHERE o.id=? AND o.status IN ('pending','retry') AND c.enabled=1
-		AND (o.incident_id IS NULL OR m.notifications_enabled=1))`, j.id).Scan(&allowed); err != nil || !allowed {
+		AND (o.incident_id IS NULL OR m.notifications_enabled=1)`, id).Scan(&nonce, &ciphertext, &body, &attempts); err != nil {
 		return
 	}
-	plain, err := a.decrypt(j.nonce, j.cipher, "channel:ntfy")
+	plain, err := a.decrypt(nonce, ciphertext, "channel:ntfy")
 	if err == nil {
 		var payload map[string]string
-		err = json.Unmarshal([]byte(j.payload), &payload)
+		err = json.Unmarshal([]byte(body), &payload)
 		if err == nil {
-			err = a.sendNtfy(string(plain), payload["title"], payload["message"], "warning", strconv.FormatInt(j.id, 10))
+			err = a.sendNtfy(string(plain), payload["title"], payload["message"], "warning", strconv.FormatInt(id, 10))
 			if err == nil {
-				_, _ = a.db.Exec(`UPDATE notification_outbox SET status='delivered',attempts=attempts+1,delivered_at=?,last_error=NULL WHERE id=?`, time.Now().Unix(), j.id)
+				_, _ = a.db.Exec(`UPDATE notification_outbox SET status='delivered',attempts=attempts+1,delivered_at=?,last_error=NULL WHERE id=?`, time.Now().Unix(), id)
 				return
 			}
 		}
@@ -2043,12 +2033,12 @@ func (a *app) deliverNtfy(j struct {
 	if err == nil {
 		err = errors.New("notification delivery failed")
 	}
-	attempt := j.attempts + 1
+	attempt := attempts + 1
 	delay := time.Minute * time.Duration(1<<min(attempt, 6))
 	if delay > time.Hour {
 		delay = time.Hour
 	}
-	_, _ = a.db.Exec(`UPDATE notification_outbox SET status='retry',attempts=?,next_attempt_at=?,last_error=? WHERE id=? AND status IN ('pending','retry')`, attempt, time.Now().Add(delay).Unix(), safeErr(err), j.id)
+	_, _ = a.db.Exec(`UPDATE notification_outbox SET status='retry',attempts=?,next_attempt_at=?,last_error=? WHERE id=? AND status IN ('pending','retry')`, attempt, time.Now().Add(delay).Unix(), safeErr(err), id)
 }
 
 func (a *app) sendNtfy(url, title, message, tags, eventID string) error {

@@ -69,3 +69,23 @@ func TestUnknownCheckBreaksIncidentStreakAndCoverage(t *testing.T) {
 		t.Fatalf("coverage total=%d, want three provider checks", total)
 	}
 }
+
+func TestMixedFailuresOpenOneIncident(t *testing.T) {
+	a := &app{db: migratedTestDB(t)}
+	insertSyntheticMonitor(t, a.db, "torbox")
+	m := monitor{ID: 1, FailureThreshold: 3, RecoveryThreshold: 1}
+	start := time.Now().Truncate(time.Second)
+	for i, state := range []string{stateConnection, stateAPI, stateConnection} {
+		if _, err := a.recordResult(m, "authenticated", checkResult{State: state, CheckedAt: start.Add(time.Duration(i) * time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var opened, detected int64
+	var state string
+	if err := a.db.QueryRow("SELECT opened_at,detected_at,initial_state FROM incidents").Scan(&opened, &detected, &state); err != nil {
+		t.Fatal(err)
+	}
+	if opened != start.Unix() || detected != start.Unix()+120 || state != stateConnection {
+		t.Fatalf("unexpected incident %d %d %s", opened, detected, state)
+	}
+}
